@@ -9,12 +9,41 @@ from datetime import datetime
 import torch
 from accelerate import Accelerator
 from accelerate.utils import DistributedDataParallelKwargs
-from torchvision.utils import make_grid, save_image
+from PIL import Image, ImageDraw, ImageFont
+from torchvision.transforms.functional import to_pil_image
+from torchvision.utils import save_image
 from tqdm import tqdm
 
 from data import build_dataset, cycle
 from meanflow import MeanFlow
 from models.dit import MFDiT
+
+
+def save_sample_grid(samples, path, scales, nrow):
+    if not scales:
+        save_image(samples, path, nrow=nrow or math.isqrt(len(samples)))
+        return
+
+    # The sampler returns one batch of identical classes per guidance scale.
+    columns = len(samples) // len(scales)
+    height, width = samples.shape[-2:]
+    zoom = max(1, math.ceil(96 / width))
+    width, height = width * zoom, height * zoom
+    gap, label_width = 3, 80
+    canvas = Image.new("RGB", (label_width + columns * (width + gap),
+                               len(scales) * (height + gap) + gap), "#12161c")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=14)
+    samples = samples.detach().float().clamp(0, 1).cpu()
+    for row, scale in enumerate(scales):
+        y = gap + row * (height + gap)
+        draw.text((label_width // 2, y + height // 2), f"CFG {scale}",
+                  fill="white", font=font, anchor="mm")
+        for col in range(columns):
+            sample = samples[row * columns + col]
+            tile = to_pil_image(sample).resize((width, height), Image.Resampling.NEAREST)
+            canvas.paste(tile, (label_width + col * (width + gap), y))
+    canvas.save(path)
 
 
 if __name__ == '__main__':
@@ -115,9 +144,12 @@ if __name__ == '__main__':
             f.write(f"MF mode: {meanflow.mode}\n")
             f.write(f"Model size: {n_params / 1e6:.2f}M\n\n")
 
+    fm_warmup_steps = cfg.get("fm_warmup_steps", 0)
     global_step = 0
     grad_clip = cfg['grad_clip']
-    losses = log_fm_loss = log_mf_loss = log_mf_v_mse = log_grad_norm = 0.0
+    totals = torch.zeros(6, device=accelerator.device)
+    peak_norm = torch.zeros((), device=accelerator.device)
+    window_steps = 0
 
     model.train()
     pbar = tqdm(
@@ -134,52 +166,66 @@ if __name__ == '__main__':
             with torch.no_grad():
                 x = vae.encode(x).latent_dist.sample()
 
-        loss, mse_val = meanflow.loss(model, x, c)
+        fm_only = global_step < fm_warmup_steps
+        phase = "FM" if fm_only else meanflow.mode
+        loss, mse_val = meanflow.loss(model, x, c, fm_only=fm_only)
         accelerator.backward(loss)
         grad_norm = accelerator.clip_grad_norm_(model.parameters(), grad_clip)
+        lr = optimizer.param_groups[0]['lr']
         optimizer.step()
         if scheduler is not None:
             scheduler.step()
         optimizer.zero_grad()
 
         global_step += 1
-        losses += loss.item()
-        log_fm_loss += mse_val['fm_loss'].item()
-        log_mf_loss += mse_val['mf_loss'].item()
-        log_mf_v_mse += mse_val['mf_v_mse'].item()
-        log_grad_norm += grad_norm.item()
+        # clip_grad_norm_ returns the total norm before clipping.
+        metrics = torch.stack([
+            loss.detach(), mse_val['fm_loss'], mse_val['mf_loss'],
+            mse_val['mf_v_mse'], grad_norm, (grad_norm > grad_clip).float(),
+        ])
+        totals += metrics
+        peak_norm = torch.maximum(peak_norm, grad_norm)
+        window_steps += 1
 
         if accelerator.is_main_process:
+            current, fm, mf, mse, norm, _ = metrics.tolist()
             pbar.set_postfix(
-                Loss=f"{loss.item():.4f}",
-                MF_V_MSE=f"{mse_val['mf_v_mse'].item():.4f}",
+                Phase=phase, Loss=f"{current:.4f}", FM=f"{fm:.4f}", MF=f"{mf:.4f}",
+                MF_V_MSE=f"{mse:.4f}", Grad_Norm=f"{norm:.3f}", LR=f"{lr:.2e}",
                 refresh=False,
             )
 
-        if accelerator.is_main_process and global_step % cfg['log_step'] == 0:
-            s = cfg['log_step']
-            with open(cfg['log_file'], 'a') as f:
-                lr = optimizer.param_groups[0]['lr']
-                f.write(
-                    f"{time.asctime(time.localtime(time.time()))}\n"
-                    f"Step: {global_step}    LR: {lr:.6f}    Grad_Norm: {log_grad_norm / s:.6f}\n"
-                    f"Loss: {losses / s:.6f}    FM_Loss: {log_fm_loss / s:.6f}    "
-                    f"MF_Loss: {log_mf_loss / s:.6f}    MF_V_MSE: {log_mf_v_mse / s:.6f}\n"
-                )
-            losses = log_fm_loss = log_mf_loss = log_mf_v_mse = log_grad_norm = 0.0
+        if global_step % cfg['log_step'] == 0 or global_step in (fm_warmup_steps, cfg['n_steps']):
+            averages = accelerator.reduce(totals, reduction="mean") / window_steps
+            # DDP synchronizes gradients before clipping.
+            if accelerator.is_main_process:
+                avg_loss, fm, mf, mse, norm, clip_rate = averages.tolist()
+                with open(cfg['log_file'], 'a') as f:
+                    f.write(
+                        f"{time.asctime(time.localtime(time.time()))}\n"
+                        f"Step: {global_step}    Phase: {phase}    LR: {lr:.6e}    Grad_Norm: {norm:.6f}    "
+                        f"Grad_Norm_Max: {peak_norm.item():.6f}    Clip_Rate: {clip_rate:.2%}\n"
+                        f"Loss: {avg_loss:.6f}    FM_Loss: {fm:.6f}    "
+                        f"MF_Loss: {mf:.6f}    MF_V_MSE: {mse:.6f}\n"
+                    )
+            totals.zero_()
+            peak_norm.zero_()
+            window_steps = 0
 
         if global_step % cfg['sample_step'] == 0:
             if accelerator.is_main_process:
                 z = meanflow.sample_each_class(
-                    model_module, n_per_class=1, classes=cfg['sample_classes']
+                    model_module, n_per_class=1, classes=cfg['sample_classes'],
+                    device=accelerator.device, cfg_scales=cfg.get('sample_cfg_scales'),
                 )
                 if use_latent:
                     with torch.no_grad():
-                        z = vae.decode(z).sample
+                        rows = z.split(cfg['sample_nrow'] or len(z))
+                        z = torch.cat([vae.decode(row).sample for row in rows])
                     z = z * 0.5 + 0.5
-                save_image(
-                    make_grid(z, nrow=cfg['sample_nrow'] or int(z.shape[0] ** 0.5)),
-                    os.path.join(cfg['image_dir'], f'step_{global_step:07d}.png'),
+                save_sample_grid(
+                    z, os.path.join(cfg['image_dir'], f'step_{global_step:07d}.png'),
+                    cfg.get('sample_cfg_scales'), cfg['sample_nrow'],
                 )
             accelerator.wait_for_everyone()
             model.train()

@@ -12,9 +12,11 @@ config = dict(
     weight_decay=0.0,
     grad_clip=5.0,
     mixed_precision='bf16',
+    fm_warmup_steps=2500,  # Set to 0 to train MeanFlow from step 1.
     scheduler=dict(warmup_steps=2500, min_lr_ratio=0.1),
     log_step=1000,
     sample_step=1000,
+    sample_cfg_scales=[1.5, 2.0, 2.5, 3.0],
     sample_nrow=5,
     sample_classes=[157, 281, 1, 404, 805],
     latent=True,
@@ -32,10 +34,13 @@ config = dict(
     ),
     meanflow=dict(
         mode="i-meanflow",
+        jvp_method="autograd",  # "finite_difference" enables Flash Attention when supported
+        jvp_dt=0.005,
         normalizer=["mean_std", 0.0, 1 / latent_factor],
         time_dist=["lognorm", -0.4, 1.0],
         cfg_ratio=0.10,
         cfg_scale=[1.0, 7.5],
+        sample_cfg_scale=3.0,
         cfg_scale_ratio=0.75,
         adaptive_l2_gamma=0.0,
         adaptive_l2_c=1e-2,

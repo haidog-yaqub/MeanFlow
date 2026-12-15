@@ -10,6 +10,10 @@ PyTorch implementation of [Mean Flows for One-step Generative Modeling](https://
 
 ## Updates
 
+**2026.12.15**
+  - All configs default to 2,500 FM warmup steps to train both heads to predict instantaneous velocity before MeanFlow training begins. Set `fm_warmup_steps=0` to skip warmup.
+  - Set `jvp_method="finite_difference"` to approximate `dudt` with two forward passes in place of the autograd JVP. This makes it easier to use Flash Attention and FSDP without custom Triton kernels. See [the MNIST example](configs/mnist_fd.py).
+
 **2026.06.13**
   - MeanFlow and iMF training (`meanflow.mode`: `"meanflow"` / `"i-meanflow"`)
   - Dual-head DiT: `u` for MeanFlow, `v` for flow matching
@@ -36,13 +40,15 @@ python train.py --config configs/cifar10.py --run_suffix exp1
 accelerate launch --num_processes 2 train.py --config configs/mnist.py
 ```
 
-| Config | Dataset |
-|--------|---------|
-| `configs/mnist.py` | MNIST |
-| `configs/cifar10.py` | CIFAR-10 |
-| `configs/imagenet_latent.py` | ImageNet (latent, VAE) |
+| Dataset | Autograd JVP | Finite-difference JVP |
+|---------|--------------|-----------------------|
+| MNIST | `configs/mnist.py` | `configs/mnist_fd.py` |
+| CIFAR-10 | `configs/cifar10.py` | `configs/cifar10_fd.py` |
+| ImageNet (latent, VAE) | `configs/imagenet_latent.py` | `configs/imagenet_latent_fd.py` |
 
 Common config fields: `n_steps`, `batch_size`, `grad_clip`, `mixed_precision`, `meanflow.mode`, `meanflow.cfg_scale`.
+
+The example configs start with 2,500 FM-only steps, included in `n_steps`. Both heads learn the same velocity at `r=t` and `w=1` in one forward pass, skipping CFG targets and JVP. Set `fm_warmup_steps=0` to disable this independently of learning-rate warmup.
 
 Training logs are saved to `logs/{run_name}/`:
 
@@ -75,19 +81,12 @@ logs/{run_name}/
 - [x] Classifier-Free Guidance
 - [x] Latent image training
 - [x] Improved MeanFlow (iMF)
-- [ ] Triton JVP + Flash Attention
+- [x] Finite-difference JVP + Flash Attention
 
-## Known Issues
+## JVP and Flash Attention
 
-- `jvp` is currently incompatible with PyTorch's native Flash Attention (`scaled_dot_product_attention`).
-
-- Solution in this repo:
-  - Run the JVP pass under `no_grad` (for `dudt` only) without Flash Attention.
-  - Run a separate gradient-enabled forward pass for optimization with Flash Attention.
-
-- Other advanced solutions:
-  - Triton-based kernels with JVP support (e.g. [rcm](https://github.com/NVlabs/rcm)) will allow Flash Attention within JVP.
-  - Such kernels may offer additional speed and memory benefits, but are not currently supported in this repository.
+- `autograd` (default) computes the JVP with Flash Attention disabled.
+- `finite_difference` estimates the JVP with two forward passes and enables Flash Attention on supported GPUs with FP16 or BF16. No custom Triton kernels are required.
 
 ## Acknowledgement
 
