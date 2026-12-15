@@ -26,7 +26,7 @@ PyTorch implementation of [Mean Flows for One-step Generative Modeling](https://
 `i-meanflow` (`meanflow.mode: "i-meanflow"`) is more stable and recommended for your projects. `meanflow` mode is kept for reference.
 
 ```bash
-pip install torch accelerate torchvision einops tqdm diffusers
+pip install torch accelerate torchvision einops tqdm diffusers timm
 ```
 
 ```bash
@@ -39,6 +39,28 @@ python train.py --config configs/cifar10.py --run_suffix exp1
 # multi-GPU
 accelerate launch --num_processes 2 train.py --config configs/mnist.py
 ```
+
+### Finite-difference JVP
+
+Use an `_fd.py` config to estimate `dudt` with two forward passes. This enables Flash Attention on supported GPUs with BF16 or FP16 and requires no custom Triton kernels.
+
+```bash
+# Single GPU
+python train.py --config configs/mnist_fd.py
+
+# Two GPUs
+accelerate launch --multi_gpu --num_processes 2 --mixed_precision bf16 train.py --config configs/mnist_fd.py
+```
+
+To switch an existing config while keeping its training schedule, add this line after the `config` definition:
+
+```python
+config["meanflow"].update(jvp_method="finite_difference", jvp_dt=0.005)
+```
+
+The MNIST FD example runs for 10,000 steps. The original MNIST config runs for 200,000 steps.
+
+### Training configs
 
 | Dataset | Autograd JVP | Finite-difference JVP |
 |---------|--------------|-----------------------|
