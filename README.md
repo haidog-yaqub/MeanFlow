@@ -58,8 +58,6 @@ To switch an existing config while keeping its training schedule, add this line 
 config["meanflow"].update(jvp_method="finite_difference", jvp_dt=0.005)
 ```
 
-The MNIST FD example runs for 10,000 steps. The original MNIST config runs for 200,000 steps.
-
 ### Training configs
 
 | Dataset | Autograd JVP | Finite-difference JVP |
